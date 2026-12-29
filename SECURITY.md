@@ -2,8 +2,8 @@
 
 ## Supported versions
 
-The current `main` branch and the active Arena branch receive fixes. This is a
-beta project; do not use it as an authorization boundary.
+The current `main` branch receives fixes. This is a beta project; do not use
+it as an authorization boundary.
 
 ## Reporting
 
@@ -34,10 +34,14 @@ memory files.
 - **REST API** requires `MEMOGRAPH_API_KEY`; keys are compared with
   `secrets.compare_digest`. CORS is disabled unless origins are explicitly
   configured, and an in-process sliding-window limiter protects HTTP and
-  WebSocket handshakes. Swagger UI and ReDoc are disabled.
+  WebSocket handshakes. Swagger UI and ReDoc are disabled. Validation errors
+  from the memory layer map to 4xx JSON responses instead of 500s, and
+  caller-supplied grep regexes reject empty, over-long, and nested-quantifier
+  patterns.
 - **WebSocket events** use the same API key as HTTP, sent in handshake headers
   rather than the URL. The TypeScript client does not put the key in query
-  parameters.
+  parameters. Disconnected clients are detected so their subscription is
+  released.
 - **Secrets** stay in environment variables or `.env`, which is ignored by Git.
   `.env.example` contains only empty values. PyPI uses OIDC trusted publishing;
   npm publishing requires an `NPM_TOKEN` repository secret.

@@ -75,22 +75,27 @@ class IndexPointer(BaseModel):
         conf = f"{self.confidence:.1f}"
         summary = self.summary
         path = self.topic_file_path
-        suffix = f" -> {path} ({date}, conf={conf})"
+
+        def suffix_for(value: str) -> str:
+            return f" -> {value} ({date}, conf={conf})"
+
+        suffix = suffix_for(path)
+        # Shrink the path first when it alone does not fit next to the suffix.
+        while len(prefix) + len(suffix) > max_chars and len(path) > 1:
+            overflow = len(prefix) + len(suffix) - max_chars
+            path = path[: max(1, len(path) - overflow - 1)] + "…"
+            suffix = suffix_for(path)
+
+        budget = max_chars - len(prefix) - len(suffix)
+        if budget > 0 and len(summary) > budget:
+            summary = summary[: budget - 1] + "…" if budget > 1 else ""
+        elif budget <= 0:
+            summary = ""
         line = f"{prefix}{summary}{suffix}"
         if len(line) <= max_chars:
             return line
-
-        overflow = len(line) - max_chars
-        if len(summary) > overflow + 1:
-            summary = summary[: max(1, len(summary) - overflow - 1)] + "…"
-            line = f"{prefix}{summary}{suffix}"
-        if len(line) > max_chars:
-            overflow = len(line) - max_chars
-            if len(path) > overflow + 1:
-                path = path[: max(1, len(path) - overflow - 1)] + "…"
-                suffix = f" -> {path} ({date}, conf={conf})"
-                line = f"{prefix}{summary}{suffix}"
-        return line[:max_chars]
+        # Last resort for a pathological topic id: keep the parseable suffix.
+        return f"{suffix.lstrip()}"[:max_chars]
 
     @property
     def pointer_line(self) -> str:

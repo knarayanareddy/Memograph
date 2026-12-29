@@ -128,14 +128,23 @@ class TokenBudgetManager:
         for topic in topics:
             if remaining <= 0:
                 break
+            topic_header = f"\n## Topic: {topic.topic_name}\n\n"
             markdown = topic.to_markdown()
-            tokens = self.count(markdown)
+            block = f"{topic_header}{markdown}"
+            tokens = self.count(block)
             if tokens > remaining:
-                markdown = self.truncate(markdown, remaining)
-                tokens = self.count(markdown)
+                # Reserve room for the topic header so the full block still fits.
+                budget = remaining - self.count(topic_header)
+                if budget <= 0:
+                    break
+                markdown = self.truncate(markdown, budget)
+                block = f"{topic_header}{markdown}"
+                tokens = self.count(block)
             if tokens <= 0:
                 break
-            topic_parts.append(f"\n## Topic: {topic.topic_name}\n\n{markdown}")
+            if tokens > remaining:
+                break
+            topic_parts.append(block)
             topic_tokens += tokens
             loaded.append(topic.topic_id)
             remaining -= tokens

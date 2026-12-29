@@ -90,3 +90,17 @@ def test_invalid_models():
             summary="s",
             confidence=0.5,
         )
+
+
+def test_pointer_line_keeps_suffix_parseable_for_long_paths():
+    pointer = IndexPointer(
+        topic_id="topic_" + "x" * 40,
+        topic_file_path="topics/" + ("p" * 300) + ".json",
+        summary="s" * 80,
+        confidence=0.7,
+    )
+    line = pointer.pointer_line
+    assert len(line) <= 150
+    assert line.count(" -> ") == 1
+    assert "conf=0.7)" in line
+    assert line.endswith(")")

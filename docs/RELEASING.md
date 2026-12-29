@@ -42,13 +42,22 @@ git tag v0.2.0
 git push origin v0.2.0
 ```
 
+Only tags in the `vX.Y.Z` form trigger the workflow. Each job first fails when
+the tag does not match the version in `pyproject.toml` (Python job) or
+`sdk/typescript/package.json` (TypeScript job).
+
 The workflow:
 
-1. Builds the Python sdist and wheel with `uv build`.
+1. Runs lint, format check, type check, and the non-integration tests for the
+   Python package, then builds the sdist and wheel with `uv build`.
 2. Publishes to PyPI with OIDC trusted publishing; no PyPI password is stored.
 3. Creates a GitHub release with generated notes and attached Python artifacts.
-4. Runs `npm ci` and `npm test` for the TypeScript package.
+4. Runs `npm ci`, the TypeScript type check, and `npm test` for the TypeScript
+   package.
 5. Publishes `memograph-sdk` with `npm publish --provenance --access public`.
+
+Each job has its own least-privilege `permissions` block; the default workflow
+permission is `contents: read`. All actions are pinned to full commit SHAs.
 
 ## Required configuration
 

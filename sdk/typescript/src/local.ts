@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -137,6 +138,39 @@ function titleize(topicId: string): string {
     .join(" ");
 }
 
+const CONFIDENCE_LEVELS = new Set<string>(Object.keys(CONFIDENCE_SCORE));
+
+function assertConfidence(value: string): ConfidenceLevel {
+  if (!CONFIDENCE_LEVELS.has(value)) {
+    throw new MemographError(
+      `Invalid confidence level ${JSON.stringify(value)}; expected verified, observed, inferred, or stale`,
+    );
+  }
+  return value as ConfidenceLevel;
+}
+
+/** Mirrors Python `validate_fact_content`: non-empty, no NUL, bounded length. */
+function validateContent(value: string): string {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new MemographError("content must be non-empty");
+  }
+  if (value.includes("\x00")) {
+    throw new MemographError("content cannot contain NUL bytes");
+  }
+  if (value.length > MAX_FACT_CHARS) {
+    throw new MemographError(`content too long: ${value.length} > ${MAX_FACT_CHARS}`);
+  }
+  return value;
+}
+
+/** Keeps a topic name on one line so it cannot inject Markdown index lines. */
+function sanitizeTopicName(value: string): string {
+  // eslint-disable-next-line no-control-regex
+  const cleaned = value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned) throw new MemographError("topicName must be non-empty");
+  return clipText(cleaned, 200);
+}
+
 export class LocalMemograph {
   private db: DatabaseSync | null = null;
   private readonly basePath: string;
@@ -158,14 +192,25 @@ export class LocalMemograph {
   }
 
   async open(): Promise<void> {
+    if (this.db) throw new MemographError("LocalMemograph is already open");
     fs.mkdirSync(this.topicsPath, { recursive: true });
     fs.mkdirSync(this.transcriptsPath, { recursive: true });
     const db = new DatabaseSync(this.dbPath);
-    db.exec("PRAGMA journal_mode=WAL;");
-    db.exec("PRAGMA foreign_keys=ON;");
-    db.exec(SCHEMA);
-    this.db = db;
-    this.reconcile();
+    try {
+      db.exec("PRAGMA journal_mode=WAL;");
+      db.exec("PRAGMA foreign_keys=ON;");
+      db.exec(SCHEMA);
+      this.db = db;
+      this.reconcile();
+    } catch (error) {
+      this.db = null;
+      try {
+        db.close();
+      } catch {
+        // Keep the original open/reconcile error.
+      }
+      throw error;
+    }
   }
 
   async close(): Promise<void> {
@@ -401,7 +446,11 @@ export class LocalMemograph {
     try {
       this.writeViews(db, pointers);
     } catch (error) {
-      this.reconcile();
+      try {
+        this.reconcile();
+      } catch {
+        // Recovery failed as well; report the original write error below.
+      }
       throw error;
     }
   }
@@ -413,37 +462,66 @@ export class LocalMemograph {
     options: RememberOptions = {},
   ): Promise<WriteResult> {
     assertTopicId(topicId);
-    const text = clipText(content, MAX_FACT_CHARS);
-    if (!text.trim()) throw new MemographError("content must be non-empty");
+    const text = validateContent(content);
     if (!source.trim()) throw new MemographError("source must be non-empty");
-    const confidence = options.confidence ?? "observed";
+    const confidence = assertConfidence(options.confidence ?? "observed");
     if (confidence === "verified" && !options.verificationHint) {
       throw new MemographError("verified facts require a verification hint");
     }
+    const newTopicName =
+      options.topicName !== undefined
+        ? sanitizeTopicName(options.topicName)
+        : titleize(topicId);
+    const newTags = options.tags ?? [];
+    const meta = JSON.stringify(options.meta ?? {});
+    const lastVerified = confidence === "verified" ? nowIso() : null;
     const db = this.assertOpen();
     const now = nowIso();
-    const factId = stableId(`${topicId}|${text}|${source}|${now}`, "fact", 8);
-    const topicName = options.topicName ?? titleize(topicId);
-    const tags = JSON.stringify(options.tags ?? []);
-    const meta = JSON.stringify(options.meta ?? {});
-    const lastVerified = confidence === "verified" ? now : null;
+    let factId = stableId(`${topicId}|${text}|${source}|${now}`, "fact", 8);
     let pointers: Pointer[] = [];
     this.transaction(() => {
-      db.prepare(
-        `INSERT INTO topics(
-          agent_id, topic_id, topic_name, tags_json, file_path, created_at, last_modified
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(agent_id, topic_id) DO UPDATE SET
-          last_modified = excluded.last_modified`,
-      ).run(
+      // Identical writes in the same millisecond must not collide on fact_id.
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        const exists = this.row(
+          "SELECT 1 AS present FROM facts WHERE agent_id = ? AND topic_id = ? AND fact_id = ?",
+          this.agentId,
+          topicId,
+          factId,
+        );
+        if (!exists) break;
+        factId = stableId(`${topicId}|${text}|${source}|${now}|${randomUUID()}`, "fact", 8);
+      }
+      const existing = this.row(
+        "SELECT topic_name, tags_json, created_at FROM topics WHERE agent_id = ? AND topic_id = ?",
         this.agentId,
         topicId,
-        topicName,
-        tags,
-        `topics/${topicId}.json`,
-        now,
-        now,
       );
+      if (existing) {
+        const merged = Array.from(
+          new Set([
+            ...parseJson<string[]>(existing.tags_json, []),
+            ...newTags,
+          ]),
+        ).sort();
+        db.prepare(
+          `UPDATE topics SET tags_json = ?, last_modified = ?
+           WHERE agent_id = ? AND topic_id = ?`,
+        ).run(JSON.stringify(merged), now, this.agentId, topicId);
+      } else {
+        db.prepare(
+          `INSERT INTO topics(
+            agent_id, topic_id, topic_name, tags_json, file_path, created_at, last_modified
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          this.agentId,
+          topicId,
+          newTopicName,
+          JSON.stringify(Array.from(new Set(newTags)).sort()),
+          `topics/${topicId}.json`,
+          now,
+          now,
+        );
+      }
       db.prepare(
         `INSERT INTO facts(
           agent_id, topic_id, fact_id, content, source, confidence,
@@ -478,6 +556,10 @@ export class LocalMemograph {
 
   async recall(query: string, topK = 3): Promise<TopicFile[]> {
     const db = this.assertOpen();
+    if (!Number.isFinite(topK)) {
+      throw new MemographError("topK must be a finite number");
+    }
+    const limit = Math.min(50, Math.max(1, Math.trunc(topK)));
     const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
     if (terms.length === 0) return [];
     const scored = this.allTopics(db).map((topic) => {
@@ -498,7 +580,7 @@ export class LocalMemograph {
     return scored
       .filter((item) => item.score > 0)
       .sort((left, right) => right.score - left.score || left.topic.topic_id.localeCompare(right.topic.topic_id))
-      .slice(0, Math.max(1, topK))
+      .slice(0, limit)
       .map((item) => item.topic);
   }
 
@@ -546,14 +628,15 @@ export class LocalMemograph {
       factId,
     );
     if (!existing) return false;
-    const confidence =
-      options.newConfidence ?? (String(existing.confidence) as ConfidenceLevel);
+    const confidence = assertConfidence(
+      options.newConfidence ?? String(existing.confidence),
+    );
     if (confidence === "verified" && !options.verificationSource) {
       throw new MemographError("verified confidence requires verificationSource");
     }
     const content =
       options.newContent !== undefined
-        ? clipText(options.newContent, MAX_FACT_CHARS)
+        ? validateContent(options.newContent)
         : String(existing.content);
     const verificationHint =
       options.verificationSource ?? (existing.verification_hint ? String(existing.verification_hint) : null);
@@ -817,11 +900,16 @@ export class LocalMemograph {
     maxResults = 20,
     regex = false,
   ): Promise<Array<Record<string, unknown>>> {
+    if (typeof pattern !== "string" || !pattern) {
+      throw new MemographError("pattern must be a non-empty string");
+    }
+    if (maxResults <= 0) return [];
     let matcher: (value: string) => boolean;
     if (regex) {
       let compiled: RegExp;
       try {
-        compiled = new RegExp(pattern);
+        // Python compiles with re.IGNORECASE; keep the same semantics.
+        compiled = new RegExp(pattern, "i");
       } catch {
         throw new MemographError("Invalid regex pattern");
       }

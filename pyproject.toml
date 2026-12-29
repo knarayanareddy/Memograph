@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.24,<2"]
+requires = ["hatchling>=1.27,<2"]
 build-backend = "hatchling.build"
 
 [project]
@@ -8,13 +8,13 @@ version = "0.2.0"
 description = "A self-healing, bandwidth-aware memory system for AI agents"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Memograph contributors" }]
 keywords = ["ai", "agents", "memory", "llm", "context"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
-  "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",

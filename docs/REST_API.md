@@ -40,6 +40,23 @@ public. Swagger UI and ReDoc are disabled; this site is the canonical docs.
 `MEMOGRAPH_API_CORS_ORIGINS` accepts a comma-separated list or a JSON list.
 CORS middleware is not added unless at least one origin is configured.
 
+## Errors
+
+Error responses use FastAPI's JSON shape `{"detail": ...}`:
+
+| Status | Meaning |
+| --- | --- |
+| `401` | Missing or invalid API key (`WWW-Authenticate: Bearer`) |
+| `422` | Invalid request body, invalid `topic_id`, empty content, unknown confidence, invalid regex, or plan parse error |
+| `409` | Index limit reached during a write, or consolidation lock unavailable |
+| `400` | Token budget or context request rejected |
+| `429` | Rate limit exceeded (`Retry-After: 60`) |
+| `503` | Service not initialized |
+
+`POST /grep` with `regex: true` rejects an empty pattern, patterns longer than
+500 characters, and nested-quantifier patterns such as `(a+)+`; use a plain
+substring search for those inputs. Matching is case-insensitive.
+
 ## Endpoints
 
 | Method | Path | Purpose |

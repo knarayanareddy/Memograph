@@ -66,3 +66,44 @@ def test_count_truncate_and_pressure():
     assert builder.count(truncated) <= 10
     assert truncated.endswith("[truncated]")
     assert builder.pressure_level(6_000) == "critical"
+
+
+def test_topic_header_counts_toward_budget():
+    index, _ = fixtures()
+    topic = TopicFile(
+        topic_id="project",
+        topic_name="Project",
+        facts=[
+            MemoryFact(
+                content="x" * 1000,
+                confidence=ConfidenceLevel.OBSERVED,
+                source="s",
+            )
+        ],
+    )
+    builder = TokenBudgetManager(custom_context_size=2_800)
+    built = builder.build(index, [topic])
+    assert built.total_tokens <= built.available_input
+    assert built.topics_loaded == ["project"]
+
+
+def test_truncated_topic_block_fits_budget():
+    index, _ = fixtures()
+    topics = [
+        TopicFile(
+            topic_id=f"topic_{i}",
+            topic_name=f"Topic {i}",
+            facts=[
+                MemoryFact(
+                    content="y" * 900,
+                    confidence=ConfidenceLevel.OBSERVED,
+                    source="s",
+                )
+            ],
+        )
+        for i in range(4)
+    ]
+    builder = TokenBudgetManager(custom_context_size=3_000)
+    built = builder.build(index, topics)
+    assert built.total_tokens <= built.available_input
+    assert built.topics_loaded

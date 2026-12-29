@@ -63,10 +63,15 @@ class ConsolidationGates:
         """Bypass time/session/scan gates; the exclusive lock is still checked."""
         return cls(min_hours=0, min_sessions=0, min_scan_interval_minutes=0)
 
-    def check_scan_interval(self) -> GateResult:
+    def check_scan_interval(self, previous_scan: datetime | None = None) -> GateResult:
         now = datetime.now(UTC)
-        if self._last_scan is not None:
-            remaining = self.min_scan_interval - (now - self._last_scan)
+        last_scan = previous_scan
+        if last_scan is None or (
+            self._last_scan is not None and _aware(self._last_scan) > _aware(last_scan)
+        ):
+            last_scan = self._last_scan
+        if last_scan is not None:
+            remaining = self.min_scan_interval - (now - _aware(last_scan))
             if remaining.total_seconds() > 0:
                 return GateResult("scan_interval", False, f"Too soon (retry in {remaining})", now)
         self._last_scan = now
@@ -121,9 +126,10 @@ class ConsolidationGates:
         last_consolidated: datetime | None,
         session_count: int,
         lock_available: bool,
+        last_scan: datetime | None = None,
     ) -> GateReport:
         results = [
-            self.check_scan_interval(),
+            self.check_scan_interval(last_scan),
             self.check_time_gate(last_consolidated),
             self.check_session_gate(session_count),
         ]

@@ -104,5 +104,6 @@ runs reproducible without a separate `requirements-dev.txt`.
 
 PyPI publishing uses OIDC trusted publishing with `id-token: write`; no PyPI
 password is stored in the repository. npm publishing uses `NPM_TOKEN` and
-`--provenance`. GitHub releases are generated from tags. All three workflows
-are tag-triggered, never auto-merged, and never run on pull requests.
+`--provenance`. GitHub releases are generated from tags. The release workflow is
+tag-triggered, never auto-merged, and never runs on pull requests; it runs
+the lint, typecheck, and test suites before publishing.

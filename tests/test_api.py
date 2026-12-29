@@ -172,3 +172,32 @@ async def test_event_broker_bounded_delivery():
         assert broker.publish(make_event("two", value=2)) == 1
         assert (await queue.get())["payload"]["value"] == 2
     assert broker.subscriber_count == 0
+
+
+def test_validation_errors_return_4xx(settings):
+    with TestClient(create_app(settings)) as client:
+        bad_topic = client.post(
+            "/remember",
+            headers=HEADERS,
+            json={"topic_id": "Bad ID", "content": "x", "source": "api-test"},
+        )
+        assert bad_topic.status_code == 422
+        bad_conf = client.post(
+            "/remember",
+            headers=HEADERS,
+            json={"topic_id": "ok", "content": "x", "source": "api-test", "confidence": "bogus"},
+        )
+        assert bad_conf.status_code == 422
+        nested = client.post("/grep", headers=HEADERS, json={"pattern": "(a+)+$", "regex": True})
+        assert nested.status_code == 422
+        empty = client.post("/grep", headers=HEADERS, json={"pattern": "", "regex": True})
+        assert empty.status_code == 422
+
+
+def test_websocket_disconnect_releases_subscription(settings):
+    app = create_app(settings)
+    with TestClient(app) as client:
+        with client.websocket_connect("/events", headers=HEADERS) as websocket:
+            websocket.send_text("ping")
+            assert app.state.events.subscriber_count == 1
+        assert app.state.events.subscriber_count == 0

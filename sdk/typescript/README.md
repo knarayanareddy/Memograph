@@ -30,7 +30,7 @@ const client = new MemographClient({
 });
 
 await client.remember({
-  topicId: "project_stack",
+  topic_id: "project_stack",
   content: "Uses FastAPI and SQLite",
   source: "readme",
 });
@@ -40,6 +40,7 @@ console.log(context.text);
 
 for await (const event of client.events()) {
   console.log(event.type, event.payload);
+  if (event.type === "memory.remembered") break; // break closes the socket
 }
 ```
 
@@ -55,6 +56,10 @@ console.log(await mg.status());
 await mg.close();
 ```
 
+`LocalMemograph` validates fact content (non-empty, no NUL, at most 1000
+characters), confidence levels, and topic names with the same rules as the
+Python store. Calling `open()` on an already-open store throws.
+
 Run local-store programs with:
 
 ```bash
@@ -69,5 +74,6 @@ npm test
 npm run typecheck
 ```
 
-`npm test` compiles to `dist/` and runs `node:test` suites against both the
-client and the local SQLite store.
+`npm test` compiles to `dist/` and runs `node:test` suites against the REST
+client (with a stub `fetch` and a local WebSocket server for `events()`) and
+the local SQLite store.

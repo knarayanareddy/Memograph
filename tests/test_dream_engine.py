@@ -116,3 +116,12 @@ async def test_injected_topic_id_is_rejected(manager_with_fake_llm, fake_llm):
         await manager_with_fake_llm.dream_now(force=True)
     assert not (manager_with_fake_llm.base_path.parent / "evil.json").exists()
     assert (await manager_with_fake_llm.status())["last_consolidated"] is None
+
+
+async def test_scan_interval_persists_across_runs(manager_with_fake_llm):
+    first = await manager_with_fake_llm.dream_now(force=True)
+    assert first.status == "completed"
+    second = await manager_with_fake_llm.dream_now(force=False)
+    assert second.skipped is True
+    assert second.skip_reason is not None
+    assert "scan_interval" in second.skip_reason

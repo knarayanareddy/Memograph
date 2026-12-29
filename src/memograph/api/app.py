@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -18,10 +19,18 @@ try:
         WebSocketDisconnect,
     )
     from fastapi.middleware.cors import CORSMiddleware
+    from fastapi.responses import JSONResponse
 except ImportError as exc:  # pragma: no cover - depends on optional extra
     raise RuntimeError("Install the 'memograph[api]' extra to use the REST API.") from exc
 
 from .. import MemoGraph, __version__
+from ..errors import (
+    ConsolidationParseError,
+    IndexLimitError,
+    LockUnavailable,
+    TokenBudgetError,
+    ValidationError,
+)
 from ..models import TopicFile
 from .auth import APIKeyAuth
 from .events import EventBroker, make_event
@@ -93,6 +102,29 @@ def create_app(settings: APISettings | None = None) -> FastAPI:
     app.state.rate_limiter = limiter
     app.state.events = events
     app.state.manager = None
+
+    # Map library-level validation/limit errors to 4xx responses instead of 500s.
+    @app.exception_handler(ValidationError)
+    async def validation_error_handler(_request: Request, exc: ValidationError) -> JSONResponse:
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+    @app.exception_handler(ConsolidationParseError)
+    async def consolidation_parse_handler(
+        _request: Request, exc: ConsolidationParseError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+    @app.exception_handler(IndexLimitError)
+    async def index_limit_handler(_request: Request, exc: IndexLimitError) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+    @app.exception_handler(LockUnavailable)
+    async def lock_unavailable_handler(_request: Request, exc: LockUnavailable) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+    @app.exception_handler(TokenBudgetError)
+    async def token_budget_handler(_request: Request, exc: TokenBudgetError) -> JSONResponse:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
 
     if settings.cors_origins:
         app.add_middleware(
@@ -284,11 +316,35 @@ def create_app(settings: APISettings | None = None) -> FastAPI:
             return
         await websocket.accept()
         async with events.subscription() as queue:
+            receive_task: asyncio.Task[Any] = asyncio.create_task(websocket.receive())
+            queue_task: asyncio.Task[dict[str, Any]] = asyncio.create_task(queue.get())
             try:
                 while True:
-                    await websocket.send_json(await queue.get())
+                    done, _ = await asyncio.wait(
+                        {receive_task, queue_task}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if receive_task in done:
+                        message = receive_task.result()
+                        if message.get("type") == "websocket.disconnect":
+                            return
+                        receive_task = asyncio.create_task(websocket.receive())
+                    if queue_task in done:
+                        await websocket.send_json(queue_task.result())
+                        queue_task = asyncio.create_task(queue.get())
             except (WebSocketDisconnect, RuntimeError):
                 return
+            finally:
+                # A disconnected client must release both the receive task and
+                # the broker subscription (handled by the context manager).
+                receive_task.cancel()
+                queue_task.cancel()
+                try:
+                    await asyncio.gather(receive_task, queue_task, return_exceptions=True)
+                except asyncio.CancelledError:
+                    # The handler task itself can be cancelled when the client
+                    # closes the connection; the children are already cancelled,
+                    # so end the handler quietly instead of leaking cancellation.
+                    pass
 
     app.include_router(router)
     return app
