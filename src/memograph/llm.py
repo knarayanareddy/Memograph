@@ -6,6 +6,7 @@ no provider-specific optional dependency names in error messages.
 
 from __future__ import annotations
 
+import re
 import time
 from abc import ABC, abstractmethod
 from typing import Any, ClassVar, Literal
@@ -15,6 +16,13 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .config import LLMProvider, MemoGraphConfig, ProviderConfig, get_config
 from .errors import ProviderError
+
+_SECRET_QUERY_RE = re.compile(r"(?i)([?&](?:key|api_key|apikey|token)=)[^&\s\"']+")
+
+
+def redact_secrets(text: str) -> str:
+    """Remove API-key query parameters from error text before it is stored or logged."""
+    return _SECRET_QUERY_RE.sub(r"\1[redacted]", text)
 
 
 class Message(BaseModel):
@@ -272,7 +280,10 @@ class GeminiProvider(BaseLLMProvider):
             },
         }
         started = time.monotonic()
-        response = await self._client.post(url, params={"key": self.config.api_key}, json=payload)
+        # The key travels in a header so it never appears in URLs, logs, or httpx errors.
+        response = await self._client.post(
+            url, headers={"x-goog-api-key": self.config.api_key}, json=payload
+        )
         response.raise_for_status()
         data = response.json()
         try:

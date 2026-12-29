@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import re
 import tomllib
 from pathlib import Path
 
@@ -16,6 +17,8 @@ def test_pyproject_is_complete():
     )
     assert project["requires-python"] == ">=3.11,<3.14"
     assert project["version"] == "0.2.0"
+    assert project["license"] == "MIT"
+    assert project["license-files"] == ["LICENSE"]
     assert project["scripts"]["memograph"] == "memograph.cli.memograph_cli:main"
     assert project["scripts"]["memograph-api"] == "memograph.api.cli:main"
     assert project["urls"]["Documentation"] == "https://knarayanareddy.github.io/Memograph/"
@@ -68,7 +71,7 @@ def test_lockfiles_and_release_automation():
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     docs = (ROOT / ".github" / "workflows" / "docs.yml").read_text(encoding="utf-8")
     release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
-    assert "astral-sh/setup-uv@v10.3.3" in ci
+    assert re.search(r"astral-sh/setup-uv@[0-9a-f]{40} # v10\.3\.3", ci)
     assert "uv sync --all-extras --frozen" in ci
     assert "mypy --python-version 3.11 --no-incremental" in ci
     assert 'mypy --python-version "${{ matrix.python-version }}" --no-incremental' in ci
@@ -78,6 +81,19 @@ def test_lockfiles_and_release_automation():
     assert "$GITHUB_STEP_SUMMARY" in ci
     assert "npm ci --prefix sdk/typescript" in ci
     assert "mkdocs build --strict" in ci
-    assert "actions/deploy-pages@v4" in docs
-    assert "pypa/gh-action-pypi-publish@release/v1" in release
+    assert re.search(r"actions/deploy-pages@[0-9a-f]{40} # v4", docs)
+    assert re.search(r"pypa/gh-action-pypi-publish@[0-9a-f]{40} # release/v1", release)
     assert "npm publish --prefix sdk/typescript --provenance" in release
+    assert "uv run --no-sync mypy --python-version 3.11 --no-incremental" in release
+    assert 'uv run --no-sync pytest -q -m "not integration"' in release
+
+
+def test_workflows_pin_actions_to_commit_shas():
+    for path in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+        text = path.read_text(encoding="utf-8")
+        for match in re.finditer(r"uses:\s*(\S+)", text):
+            ref = match.group(1)
+            if ref.startswith("./"):
+                continue
+            name, _, version = ref.partition("@")
+            assert re.fullmatch(r"[0-9a-f]{40}", version), f"{path.name}: {ref} is not pinned"

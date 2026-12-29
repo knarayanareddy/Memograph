@@ -86,6 +86,10 @@ export interface MemographEvent {
 }
 
 export interface EventSubscription extends AsyncIterableIterator<MemographEvent> {
+  /** Close code reported by the server, or null while open/unknown. */
+  readonly closeCode: number | null;
+  /** Close reason reported by the server. */
+  readonly closeReason: string | null;
   close(): void;
 }
 

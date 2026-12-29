@@ -121,3 +121,58 @@ async def test_transcripts_context_and_status(manager):
     assert status["topics"]["total"] == 1
     assert status["index"]["pointers"] == 1
     assert status["index"]["bytes"] <= status["index"]["max_bytes"]
+
+
+async def test_invalid_confidence_and_mutate_topic(manager):
+    with pytest.raises(ValidationError):
+        await manager.remember("project", "fact", source="s", confidence="bogus")
+    result = await manager.remember("project", "fact", source="s")
+    assert result.fact is not None
+    with pytest.raises(ValidationError):
+        await manager.update("project", result.fact.fact_id, new_confidence="bogus")
+    assert await manager.mutate_topic("project", lambda topic: True) is True
+    assert await manager.mutate_topic("project", lambda topic: False) is False
+    assert await manager.mutate_topic("missing_topic", lambda topic: True) is False
+
+
+async def test_last_verified_only_set_for_verified(manager):
+    result = await manager.remember("project", "fact", source="s")
+    assert result.fact is not None
+    fact_id = result.fact.fact_id
+    topic = await manager.get_topic("project")
+    assert topic is not None
+    assert topic.facts[0].last_verified is None
+    assert await manager.update(
+        "project",
+        fact_id,
+        new_confidence=ConfidenceLevel.VERIFIED,
+        verification_source="src/main.py",
+    )
+    topic = await manager.get_topic("project")
+    assert topic is not None
+    assert topic.facts[0].last_verified is not None
+    assert await manager.update("project", fact_id, new_confidence=ConfidenceLevel.OBSERVED)
+    topic = await manager.get_topic("project")
+    assert topic is not None
+    assert topic.facts[0].last_verified is None
+
+
+async def test_grep_regex_limits_and_tolerant_signals(manager):
+    await manager.start_session("session_one")
+    await manager.archive_turn("user", "hello FastAPI world")
+    await manager.end_session()
+    with pytest.raises(ValidationError):
+        await manager.grep_transcripts("(a+)+$", regex=True)
+    with pytest.raises(ValidationError):
+        await manager.grep_transcripts("(a?)+$", regex=True)
+    with pytest.raises(ValidationError):
+        await manager.grep_transcripts("(a|aa)+$", regex=True)
+    with pytest.raises(ValidationError):
+        await manager.grep_transcripts("a" * 501, regex=True)
+    hits = await manager.grep_transcripts(r"fast\w+", regex=True)
+    assert hits and "FastAPI" in hits[0]["snippet"]
+    transcript = manager._transcript_files()[0]
+    with transcript.open("a", encoding="utf-8") as handle:
+        handle.write('["not", "a", "dict"]\n')
+    signals = await manager.recent_signals(limit=10)
+    assert any("FastAPI" in signal for signal in signals)

@@ -15,6 +15,7 @@ import asyncio
 import json
 import re
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -55,6 +56,34 @@ def _parse_dt(value: str | None) -> datetime | None:
         return None
     parsed = datetime.fromisoformat(value)
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _parse_confidence(value: ConfidenceLevel | str) -> ConfidenceLevel:
+    if isinstance(value, ConfidenceLevel):
+        return value
+    try:
+        return ConfidenceLevel(value)
+    except ValueError as exc:
+        allowed = ", ".join(level.value for level in ConfidenceLevel)
+        raise ValidationError(f"Invalid confidence: {value!r}; expected one of {allowed}") from exc
+
+
+MAX_GREP_PATTERN_CHARS = 500
+# A quantified group that itself contains a quantifier or an alternation
+# (e.g. (a+)+, (a?)+, (a|aa)+) can cause catastrophic backtracking; reject it
+# before compiling.
+_NESTED_QUANTIFIER_RE = re.compile(
+    r"\((?:\\.|[^()\\])*(?:\||[+*?}])(?:\\.|[^()\\])*\)\s*(?:[+*?]|\{\d)"
+)
+
+
+def _validate_grep_regex(pattern: str) -> None:
+    if len(pattern) > MAX_GREP_PATTERN_CHARS:
+        raise ValidationError(
+            f"Regex pattern is too long (max {MAX_GREP_PATTERN_CHARS} characters)"
+        )
+    if _NESTED_QUANTIFIER_RE.search(pattern):
+        raise ValidationError("Nested quantifiers are not allowed in regex patterns")
 
 
 @dataclass
@@ -245,6 +274,22 @@ class MemoryManager:
             await self._ensure_initialized_unlocked()
             await self._save_topic_unlocked(topic)
 
+    async def mutate_topic(self, topic_id: str, mutate: Callable[[TopicFile], bool]) -> bool:
+        """Read, mutate, and save a topic under a single lock acquisition.
+
+        ``mutate`` returns ``False`` to abort without writing.
+        """
+        validate_topic_id(topic_id)
+        async with self._lock:
+            await self._ensure_initialized_unlocked()
+            topic = await self.db.get_topic(self.agent_id, topic_id)
+            if topic is None:
+                return False
+            if not mutate(topic):
+                return False
+            await self._save_topic_unlocked(topic)
+            return True
+
     async def _save_topic_unlocked(self, topic: TopicFile) -> None:
         validate_topic_id(topic.topic_id)
         topic.agent_id = self.agent_id
@@ -335,7 +380,7 @@ class MemoryManager:
 
             fact = MemoryFact(
                 content=content,
-                confidence=ConfidenceLevel(confidence),
+                confidence=_parse_confidence(confidence),
                 source=source.strip(),
                 verification_hint=verification_hint,
                 contradicts_ids=sorted(conflicting_ids)
@@ -501,11 +546,12 @@ class MemoryManager:
             if new_content is not None:
                 fact.content = validate_fact_content(new_content, self.config.limits.max_fact_chars)
             if new_confidence is not None:
-                confidence = ConfidenceLevel(new_confidence)
+                confidence = _parse_confidence(new_confidence)
                 if confidence == ConfidenceLevel.VERIFIED and not verification_source:
                     raise ValidationError("verification_source is required to promote to verified")
                 fact.confidence = confidence
-                fact.last_verified = _utcnow()
+                # Only a verified fact carries a verification timestamp.
+                fact.last_verified = _utcnow() if confidence == ConfidenceLevel.VERIFIED else None
             if verification_source is not None:
                 fact.verification_hint = verification_source
             if new_content is None and new_confidence is None and verification_source is None:
@@ -658,6 +704,8 @@ class MemoryManager:
                         data = json.loads(line)
                     except (json.JSONDecodeError, TypeError):
                         continue
+                    if not isinstance(data, dict):
+                        continue
                     content = str(data.get("content", ""))[:500]
                     if content:
                         signals.append(f"[{path.stem}] {data.get('role', 'unknown')}: {content}")
@@ -673,6 +721,8 @@ class MemoryManager:
             raise ValidationError("pattern must be a non-empty string")
         if max_results <= 0:
             return []
+        if regex:
+            _validate_grep_regex(pattern)
         try:
             needle = re.compile(pattern if regex else re.escape(pattern), re.IGNORECASE)
         except re.error as exc:

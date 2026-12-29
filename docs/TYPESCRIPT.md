@@ -38,7 +38,16 @@ for await (const event of events) {
 
 `MemographClient` covers every REST endpoint, accepts an injected `fetch`
 implementation for testing, and raises `MemographError` on non-2xx responses.
-The WebSocket client sends the API key in handshake headers, not the URL.
+The constructor rejects an empty `baseUrl` (non-http(s) values are refused) or
+an empty `apiKey`. The WebSocket client sends the API key in handshake headers,
+not the URL.
+
+`events()` returns an async iterator. Breaking out of `for await` (or throwing
+inside the loop body) calls `return()`/`throw()`, which closes the WebSocket.
+A clean server close (code 1000) ends the iteration; an abnormal close such as
+authentication rejection (code 1008) rejects `next()` with a `MemographError`.
+`subscription.closeCode` and `subscription.closeReason` expose the close
+frame details.
 
 ## Local SQLite store
 
@@ -63,6 +72,16 @@ limits, keyword recall, context budgeting, transcript archiving, grep, offline
 consolidation, SHA-256 stable IDs, and startup reconciliation. It is offline and
 does not call an LLM provider.
 
+It follows the Python store's validation rules: fact content must be non-empty,
+free of NUL bytes, and at most 1000 characters; confidence must be `verified`,
+`observed`, `inferred`, or `stale`; topic names are kept on one line; existing
+topics keep their name and merge tags; `recall` rejects non-finite `topK` and
+clamps it to 1-50; `grepTranscripts` rejects an empty pattern and its regex mode
+is case-insensitive. `open()` on a store that is already open throws, and a
+failed `open()` closes its database handle. Local `grepTranscripts` returns
+`{ session_id, role, content, created_at }` while the REST `POST /grep` returns
+`{ session_id, line, snippet }` records for transcript lines.
+
 ## Development
 
 ```bash
@@ -72,5 +91,6 @@ npm test
 npm run typecheck
 ```
 
-`npm test` compiles TypeScript and runs `node:test` suites. CI runs `npm ci`
-and `npm test` on Node.js 22. See [Releasing](RELEASING.md) for npm publishing.
+`npm test` compiles TypeScript and runs `node:test` suites for the REST/WebSocket
+client and the local SQLite store. CI runs `npm ci` and `npm test` on Node.js
+22. See [Releasing](RELEASING.md) for npm publishing.

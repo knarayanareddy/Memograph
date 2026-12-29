@@ -25,10 +25,20 @@ export interface MemographClientOptions {
   timeoutMs?: number;
 }
 
+interface PendingNext {
+  resolve: (result: IteratorResult<MemographEvent>) => void;
+  reject: (error: Error) => void;
+}
+
 class WsEventSubscription implements EventSubscription {
   private readonly queue: MemographEvent[] = [];
-  private readonly waiters: Array<(result: IteratorResult<MemographEvent>) => void> = [];
+  private readonly waiters: PendingNext[] = [];
   private closed = false;
+  private closedByCaller = false;
+  private socketError: string | null = null;
+  private failure: MemographError | null = null;
+  private code: number | null = null;
+  private reason: string | null = null;
 
   constructor(private readonly ws: WebSocket) {
     ws.on("message", (data) => {
@@ -39,15 +49,35 @@ class WsEventSubscription implements EventSubscription {
         // Ignore malformed frames; the server only emits JSON events.
       }
     });
-    ws.on("close", () => this.close(false));
-    ws.on("error", () => this.close(false));
+    ws.on("close", (code: number, reason: Buffer) => {
+      this.code = code;
+      this.reason = reason.toString("utf8") || null;
+      const abnormal = !this.closedByCaller && code !== 1005 && code !== 1000;
+      if (abnormal) {
+        const detail = this.reason ? `: ${this.reason}` : "";
+        const cause = this.socketError ? ` (${this.socketError})` : "";
+        this.failure = new MemographError(`WebSocket closed (${code})${detail}${cause}`);
+      }
+      this.close(false);
+    });
+    ws.on("error", (error: Error) => {
+      this.socketError = error.message;
+    });
+  }
+
+  get closeCode(): number | null {
+    return this.code;
+  }
+
+  get closeReason(): string | null {
+    return this.reason;
   }
 
   private push(event: MemographEvent): void {
     if (this.closed) return;
     const waiter = this.waiters.shift();
     if (waiter) {
-      waiter({ done: false, value: event });
+      waiter.resolve({ done: false, value: event });
     } else {
       this.queue.push(event);
     }
@@ -56,19 +86,41 @@ class WsEventSubscription implements EventSubscription {
   async next(): Promise<IteratorResult<MemographEvent>> {
     const queued = this.queue.shift();
     if (queued) return { done: false, value: queued };
-    if (this.closed) return { done: true, value: undefined };
-    return new Promise((resolve) => this.waiters.push(resolve));
+    if (this.closed) {
+      if (this.failure) throw this.failure;
+      return { done: true, value: undefined };
+    }
+    return new Promise<IteratorResult<MemographEvent>>((resolve, reject) => {
+      this.waiters.push({ resolve, reject });
+    });
   }
 
   [Symbol.asyncIterator](): AsyncIterableIterator<MemographEvent> {
     return this;
   }
 
+  /** Releases the socket when a `for await` loop breaks or returns early. */
+  async return(): Promise<IteratorResult<MemographEvent>> {
+    this.close();
+    return { done: true, value: undefined };
+  }
+
+  /** Releases the socket and rethrows when a `for await` body throws. */
+  async throw(error?: unknown): Promise<IteratorResult<MemographEvent>> {
+    this.close();
+    throw error instanceof Error ? error : new MemographError(String(error ?? "iterator aborted"));
+  }
+
   close(terminate = true): void {
+    if (terminate) this.closedByCaller = true;
     if (this.closed) return;
     this.closed = true;
     for (const waiter of this.waiters.splice(0)) {
-      waiter({ done: true, value: undefined });
+      if (this.failure) {
+        waiter.reject(this.failure);
+      } else {
+        waiter.resolve({ done: true, value: undefined });
+      }
     }
     if (
       terminate &&
@@ -86,6 +138,21 @@ export class MemographClient {
   private readonly timeoutMs: number;
 
   constructor(options: MemographClientOptions) {
+    if (!options.baseUrl || !options.baseUrl.trim()) {
+      throw new MemographError("baseUrl must be a non-empty http(s) URL");
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(options.baseUrl);
+    } catch {
+      throw new MemographError(`Invalid baseUrl ${JSON.stringify(options.baseUrl)}`);
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new MemographError("baseUrl must use http or https");
+    }
+    if (typeof options.apiKey !== "string" || !options.apiKey.trim()) {
+      throw new MemographError("apiKey must be a non-empty string");
+    }
     this.baseUrl = options.baseUrl.replace(/\/+$/, "") + "/";
     this.apiKey = options.apiKey;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;

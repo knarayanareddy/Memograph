@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..config import ConfidenceLevel
 from ..errors import ValidationError
-from ..llm import LLMRequest, Message
+from ..llm import LLMRequest, Message, redact_secrets
 from ..models import MemoryFact
 from ..validation import stable_id
 from .gates import ConsolidationGates, GateReport
@@ -91,11 +91,19 @@ class DreamEngine:
             else datetime.min.replace(tzinfo=UTC).isoformat()
         )
         session_count = await self.db.count_sessions_since(self.agent_id, since)
+        # Persist the scan interval across processes: DreamEngine is rebuilt on
+        # every run, so the last scan time comes from the most recent dream run.
+        last_scan_raw = await self.db.fetchval(
+            "SELECT MAX(started_at) FROM dream_runs WHERE agent_id = ?",
+            (self.agent_id,),
+        )
+        last_scan = _parse_dt(last_scan_raw)
         active_gates = ConsolidationGates.forced() if force else self.gates
         report = active_gates.check_all(
             last_consolidated=last_consolidated,
             session_count=session_count,
             lock_available=self.lock.is_available(),
+            last_scan=last_scan,
         )
         if not report.all_passed:
             return DreamResult(
@@ -206,7 +214,7 @@ class DreamEngine:
                     ended_at=_now(),
                     duration_ms=duration_ms,
                     operations_applied=operations_applied,
-                    error_message=str(exc),
+                    error_message=redact_secrets(str(exc)),
                     error_phase="consolidate",
                     **stats,
                     **llm_fields,
@@ -283,44 +291,48 @@ class DreamEngine:
         raise ValidationError(f"Unsupported operation: {operation!r}")
 
     async def _merge(self, operation: MergeOperation) -> dict[str, int]:
-        topic = await self.manager.get_topic(operation.topic_id)
-        if topic is None:
-            return {"facts_merged": 0}
         ids = set(operation.fact_ids)
-        existing = {fact.fact_id for fact in topic.facts}
-        if not ids.issubset(existing):
-            return {"facts_merged": 0}
-        topic.facts = [fact for fact in topic.facts if fact.fact_id not in ids]
-        topic.facts.append(
-            MemoryFact(
-                content=operation.merged_content,
-                confidence=ConfidenceLevel.OBSERVED,
-                source="dream:merge",
-                contradicts_ids=sorted(ids),
+
+        def apply(topic: Any) -> bool:
+            existing = {fact.fact_id for fact in topic.facts}
+            if not ids.issubset(existing):
+                return False
+            topic.facts = [fact for fact in topic.facts if fact.fact_id not in ids]
+            topic.facts.append(
+                MemoryFact(
+                    content=operation.merged_content,
+                    confidence=ConfidenceLevel.OBSERVED,
+                    source="dream:merge",
+                    contradicts_ids=sorted(ids),
+                )
             )
-        )
-        await self.manager.save_topic(topic)
-        return {"facts_merged": 1}
+            return True
+
+        # Read-modify-write happens under the manager lock so concurrent writes
+        # to the same topic are not overwritten.
+        changed = await self.manager.mutate_topic(operation.topic_id, apply)
+        return {"facts_merged": int(changed)}
 
     async def _resolve(self, operation: ResolveOperation) -> dict[str, int]:
-        topic = await self.manager.get_topic(operation.topic_id)
-        if topic is None:
-            return {"contradictions_resolved": 0}
         ids = set(operation.fact_ids)
-        existing = {fact.fact_id for fact in topic.facts}
-        if not ids.issubset(existing):
-            return {"contradictions_resolved": 0}
-        topic.facts = [fact for fact in topic.facts if fact.fact_id not in ids]
-        topic.facts.append(
-            MemoryFact(
-                content=operation.resolution,
-                confidence=ConfidenceLevel.OBSERVED,
-                source="dream:contradiction_resolution",
-                contradicts_ids=sorted(ids),
+
+        def apply(topic: Any) -> bool:
+            existing = {fact.fact_id for fact in topic.facts}
+            if not ids.issubset(existing):
+                return False
+            topic.facts = [fact for fact in topic.facts if fact.fact_id not in ids]
+            topic.facts.append(
+                MemoryFact(
+                    content=operation.resolution,
+                    confidence=ConfidenceLevel.OBSERVED,
+                    source="dream:contradiction_resolution",
+                    contradicts_ids=sorted(ids),
+                )
             )
-        )
-        await self.manager.save_topic(topic)
-        return {"contradictions_resolved": 1}
+            return True
+
+        changed = await self.manager.mutate_topic(operation.topic_id, apply)
+        return {"contradictions_resolved": int(changed)}
 
     async def _promote(self, operation: PromoteOperation) -> dict[str, int]:
         changed = await self.manager.update(

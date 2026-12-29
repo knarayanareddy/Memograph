@@ -33,3 +33,14 @@ def test_scan_interval_and_empty_report():
     assert gates.check_all(None, 5, True).all_passed is False
     empty = GateReport(all_passed=False, results=[])
     assert "unknown" in empty.summary()
+
+
+def test_scan_interval_honors_persisted_previous_scan():
+    from datetime import UTC
+
+    gates = ConsolidationGates(min_scan_interval_minutes=10)
+    recent = datetime.now(UTC) - timedelta(minutes=2)
+    assert gates.check_scan_interval(recent).passed is False
+    fresh = ConsolidationGates(min_scan_interval_minutes=10)
+    old = datetime.now(UTC) - timedelta(minutes=20)
+    assert fresh.check_scan_interval(old).passed is True

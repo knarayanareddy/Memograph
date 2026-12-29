@@ -2,48 +2,85 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 jobs:
   python:
     runs-on: ubuntu-latest
     environment: pypi
+    permissions:
+      contents: write
+      id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           python-version: "3.11"
           enable-cache: true
+      - name: Check tag matches pyproject version
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, tomllib
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          if tag != f"v{version}":
+              raise SystemExit(f"tag {tag!r} does not match pyproject version {version!r}")
+          print(f"tag {tag} matches pyproject version {version}")
+          PY
       - name: Validate locked environment
         run: uv sync --all-extras --frozen
+      - name: Lint
+        run: |
+          uv run --no-sync ruff check .
+          uv run --no-sync ruff format --check .
+      - name: Type check
+        run: uv run --no-sync mypy --python-version 3.11 --no-incremental
+      - name: Test
+        run: uv run --no-sync pytest -q -m "not integration"
       - name: Build Python distributions
         run: uv build
       - name: Publish to PyPI with OIDC
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: dist
       - name: Create GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: true
           files: dist/*
 
   typescript:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
           cache: npm
           cache-dependency-path: sdk/typescript/package-lock.json
+      - name: Check tag matches package version
+        run: |
+          node - <<'JS'
+          const fs = require("node:fs");
+          const tag = process.env.GITHUB_REF_NAME;
+          const pkg = JSON.parse(fs.readFileSync("sdk/typescript/package.json", "utf8"));
+          if (tag !== `v${pkg.version}`) {
+            console.error(`tag ${tag} does not match sdk/typescript/package.json version ${pkg.version}`);
+            process.exit(1);
+          }
+          console.log(`tag ${tag} matches package version ${pkg.version}`);
+          JS
       - name: Install npm lockfile
         run: npm ci --prefix sdk/typescript
+      - name: TypeScript type check
+        run: npm run typecheck --prefix sdk/typescript
       - name: Test TypeScript package
         run: npm test --prefix sdk/typescript
       - name: Publish npm package with provenance
